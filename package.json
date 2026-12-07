@@ -63,6 +63,7 @@
   "scripts": {
     "build": "tsc --project tsconfig.build.json",
     "test:it": "jest --testPathPatterns tests/it",
+    "test:unit": "jest --testPathPatterns tests/unit",
     "test:lint": "eslint . --flag unstable_ts_config",
     "publish": "yarn build && yarn npm publish"
   }

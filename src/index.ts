@@ -116,6 +116,7 @@ const connectionOptionsSchema = z.object({
   extraCredential: stringRecordSchema.optional(),
   ssl: sslSchema.optional(),
   extraHeaders: stringRecordSchema.optional(),
+  pollTimeoutMs: z.number().int().positive().optional(),
 });
 const queryObjectSchema = z.object({
   query: nonEmptyStringSchema,
@@ -221,6 +222,8 @@ export type ConnectionOptions = {
   readonly extraCredential?: ExtraCredential;
   readonly ssl?: SecureContextOptions;
   readonly extraHeaders?: RequestHeaders;
+  /** Fails a result poll that receives no data for this long, with code ECONNABORTED. */
+  readonly pollTimeoutMs?: number;
 };
 
 export type QueryStage = {
@@ -335,7 +338,7 @@ const cleanHeaders = (headers: RawAxiosRequestHeaders) => {
 class Client {
   private constructor(
     private readonly clientConfig: AxiosRequestConfig,
-    private readonly options: ConnectionOptions
+    readonly options: ConnectionOptions
   ) {}
 
   static create(options: ConnectionOptions): Client {
@@ -446,10 +449,6 @@ class Client {
       // trino starts running the query and we never send a cancel for it
     };
     const createQueryRes = await this.request<QueryResult>(requestConfig);
-    signal?.addEventListener('abort', () => {
-      this.cancel(createQueryRes.id);
-    });
-
     return new Iterator(new QueryIterator(this, createQueryRes, signal));
   }
 
@@ -495,6 +494,12 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
 
   next(): Promise<IteratorResult<T>> {
     return this.iter.next();
+  }
+
+  return(value?: T): Promise<IteratorResult<T>> {
+    return this.iter.return
+      ? this.iter.return(value)
+      : Promise.resolve({value, done: true});
   }
 
   /**
@@ -555,6 +560,9 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
   private readonly client: Client;
   private queryResult: QueryResult;
   private readonly signal?: AbortSignal;
+  private closed = false;
+  private cancellation?: Promise<{ok: true} | {ok: false; error: unknown}>;
+  private readonly onAbort = () => this.startCancellation();
 
   constructor(client: Client, queryResult: QueryResult, signal?: AbortSignal) {
     this.client = sanitizeInput(clientSchema, client, 'client');
@@ -563,10 +571,35 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
       queryResult,
       'queryResult'
     );
-    this.signal = sanitizeInput(
-      abortSignalSchema.optional(),
-      signal,
-      'signal'
+    this.signal = sanitizeInput(abortSignalSchema.optional(), signal, 'signal');
+    if (this.hasNext()) {
+      if (this.signal?.aborted) this.startCancellation();
+      else this.signal?.addEventListener('abort', this.onAbort, {once: true});
+    }
+  }
+
+  /**
+   * Stops iterating and cancels the query if Trino is still running it. Rejects if the cancel fails.
+   */
+  async return(): Promise<IteratorResult<QueryResult>> {
+    this.detachAbortListener();
+    if (this.hasNext()) this.startCancellation();
+    this.closed = true;
+    const cancellation = await this.cancellation;
+    if (cancellation && !cancellation.ok) throw cancellation.error;
+    return {value: undefined, done: true};
+  }
+
+  private detachAbortListener() {
+    this.signal?.removeEventListener('abort', this.onAbort);
+  }
+
+  private startCancellation() {
+    this.detachAbortListener();
+    // Observe the rejection now; return() delivers it to whoever owns the query's lifecycle.
+    this.cancellation ??= this.client.cancel(this.queryResult.id).then(
+      () => ({ok: true as const}),
+      (error: unknown) => ({ok: false as const, error})
     );
   }
 
@@ -579,7 +612,7 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
    * @returns A boolean value.
    */
   hasNext(): boolean {
-    return !!this.queryResult.nextUri;
+    return !this.closed && !!this.queryResult.nextUri;
   }
 
   /**
@@ -592,14 +625,22 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
       return Promise.resolve({value: this.queryResult, done: true});
     }
 
-    this.queryResult = sanitizeInput(
-      queryResultSchema,
-      await this.client.request<QueryResult>({
+    const result = queryResultSchema.safeParse(
+      await this.client.request<unknown>({
         url: this.queryResult.nextUri,
         signal: this.signal,
-      }),
-      'queryResult'
+        // Inactivity limit for a poll; re-fetching the same nextUri is safe, so callers can retry it.
+        timeout: this.client.options.pollTimeoutMs,
+      })
     );
+    // Keep the accepted statement available for cleanup until the reply is validated.
+    if (!result.success || result.data.id !== this.queryResult.id) {
+      throw Object.assign(new Error('Invalid Trino query result'), {
+        code: 'TRINO_INVALID_QUERY_RESULT',
+      });
+    }
+    this.queryResult = result.data;
+    if (!this.hasNext()) this.detachAbortListener();
 
     const data = this.queryResult.data ?? [];
     if (data.length === 0) {
