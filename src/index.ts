@@ -68,6 +68,9 @@ const sslSchema = z
 const authSchema = z
   .object({
     type: nonEmptyStringSchema,
+    // Declared so parsing reads them by property access; passthrough copies only own enumerable keys.
+    username: z.unknown().optional(),
+    password: z.unknown().optional(),
   })
   .passthrough()
   .superRefine((auth, ctx) => {
@@ -75,15 +78,7 @@ const authSchema = z
       return;
     }
 
-    const candidate = auth as {
-      username?: unknown;
-      password?: unknown;
-    };
-
-    if (
-      typeof candidate.username !== 'string' ||
-      candidate.username.length === 0
-    ) {
+    if (typeof auth.username !== 'string' || auth.username.length === 0) {
       ctx.addIssue({
         code: "custom",
         path: ['username'],
@@ -91,10 +86,7 @@ const authSchema = z
       });
     }
 
-    if (
-      candidate.password !== undefined &&
-      typeof candidate.password !== 'string'
-    ) {
+    if (auth.password !== undefined && typeof auth.password !== 'string') {
       ctx.addIssue({
         code: "custom",
         path: ['password'],
@@ -523,6 +515,10 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
           };
         });
       },
+      async return() {
+        await that.return?.();
+        return {value: undefined, done: true};
+      },
     };
     return new Iterator(asyncIterableIterator);
   }
@@ -639,6 +635,8 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
         code: 'TRINO_INVALID_QUERY_RESULT',
       });
     }
+    // return() may have run while this poll was in flight; its rows belong to a cancelled query.
+    if (this.closed) return {value: undefined, done: true};
     this.queryResult = result.data;
     if (!this.hasNext()) this.detachAbortListener();
 

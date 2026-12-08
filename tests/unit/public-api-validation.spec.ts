@@ -37,6 +37,27 @@ describe('public api validation', () => {
     ).toThrow('options.session.traceToken');
   });
 
+  test('Trino.create keeps basic-auth credentials exposed through getters', () => {
+    class GetterAuth {
+      readonly type = 'basic';
+      get username() {
+        return 'alice';
+      }
+      get password() {
+        return 'secret';
+      }
+    }
+
+    const trino = Trino.create({auth: new GetterAuth()});
+    const {clientConfig} = (
+      trino as unknown as {
+        client: {clientConfig: {auth?: {username: string; password: string}}};
+      }
+    ).client;
+
+    expect(clientConfig.auth).toEqual({username: 'alice', password: 'secret'});
+  });
+
   test('Trino.query rejects invalid query inputs', async () => {
     const trino = Trino.create({});
 
