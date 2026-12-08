@@ -1,6 +1,7 @@
 import axios, {AxiosRequestConfig, RawAxiosRequestHeaders} from 'axios';
 import * as https from 'https';
 import * as tls from 'tls';
+import {z} from 'zod';
 
 const DEFAULT_SERVER = 'http://localhost:8080';
 const DEFAULT_SOURCE = 'trino-js-client';
@@ -30,9 +31,159 @@ export interface Auth {
   readonly type: AuthType;
 }
 
+type BasicAuthFields = {
+  readonly username: string;
+  readonly password?: string;
+};
+
+const nonEmptyStringSchema = z.string().min(1, 'Expected a non-empty string');
+const stringRecordSchema = z.record(nonEmptyStringSchema, z.string());
+const functionSchema = z.custom<(...args: never[]) => unknown>(
+  value => typeof value === 'function',
+  {message: 'Expected a function'}
+);
+const abortSignalSchema = z.custom<AbortSignal>(
+  value => value instanceof AbortSignal,
+  {message: 'Expected an AbortSignal'}
+);
+const asyncIteratorSchema = z.custom<AsyncIterableIterator<unknown>>(
+  value => {
+    if (typeof value !== 'object' || value === null) {
+      return false;
+    }
+
+    const candidate = value as Partial<AsyncIterableIterator<unknown>>;
+    return (
+      typeof candidate.next === 'function' &&
+      typeof candidate[Symbol.asyncIterator] === 'function'
+    );
+  },
+  {message: 'Expected an async iterator'}
+);
+const sslSchema = z
+  .object({
+    rejectUnauthorized: z.boolean().optional(),
+  })
+  .catchall(z.unknown());
+const authSchema = z
+  .object({
+    type: nonEmptyStringSchema,
+    // Declared so parsing reads them by property access; passthrough copies only own enumerable keys.
+    username: z.unknown().optional(),
+    password: z.unknown().optional(),
+  })
+  .passthrough()
+  .superRefine((auth, ctx) => {
+    if (auth.type !== 'basic') {
+      return;
+    }
+
+    if (typeof auth.username !== 'string' || auth.username.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ['username'],
+        message: 'Expected a non-empty string',
+      });
+    }
+
+    if (auth.password !== undefined && typeof auth.password !== 'string') {
+      ctx.addIssue({
+        code: "custom",
+        path: ['password'],
+        message: 'Expected a string',
+      });
+    }
+  });
+const basicAuthConstructorSchema = z.object({
+  username: nonEmptyStringSchema,
+  password: z.string().optional(),
+});
+const connectionOptionsSchema = z.object({
+  server: nonEmptyStringSchema.optional(),
+  source: nonEmptyStringSchema.optional(),
+  catalog: nonEmptyStringSchema.optional(),
+  schema: nonEmptyStringSchema.optional(),
+  auth: authSchema.optional(),
+  session: stringRecordSchema.optional(),
+  extraCredential: stringRecordSchema.optional(),
+  ssl: sslSchema.optional(),
+  extraHeaders: stringRecordSchema.optional(),
+  pollTimeoutMs: z.number().int().positive().optional(),
+});
+const queryObjectSchema = z.object({
+  query: nonEmptyStringSchema,
+  catalog: nonEmptyStringSchema.optional(),
+  schema: nonEmptyStringSchema.optional(),
+  user: nonEmptyStringSchema.optional(),
+  session: stringRecordSchema.optional(),
+  extraCredential: stringRecordSchema.optional(),
+  extraHeaders: stringRecordSchema.optional(),
+});
+const queryResultSchema = z
+  .object({
+    id: nonEmptyStringSchema,
+    nextUri: nonEmptyStringSchema.optional(),
+    data: z.array(z.array(z.unknown())).optional(),
+  })
+  .passthrough();
+
+const formatIssuePath = (path: PropertyKey[]): string => {
+  return path.reduce<string>((formattedPath, segment) => {
+    if (typeof segment === 'number') {
+      return `${formattedPath}[${segment}]`;
+    }
+
+    const part = String(segment);
+    return formattedPath ? `${formattedPath}.${part}` : part;
+  }, '');
+};
+
+const sanitizeInput = <T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  label: string
+): T => {
+  const result = schema.safeParse(value);
+
+  if (result.success) {
+    return result.data;
+  }
+
+  const issues = result.error.issues
+    .map(issue => {
+      const path = formatIssuePath(issue.path);
+      return path
+        ? `${label}.${path}: ${issue.message}`
+        : `${label}: ${issue.message}`;
+    })
+    .join('; ');
+
+  throw new TypeError(issues);
+};
+
+const sanitizeQueryInput = (query: Query | string): Query | string => {
+  if (typeof query === 'string') {
+    return sanitizeInput(nonEmptyStringSchema, query, 'query');
+  }
+
+  return sanitizeInput(queryObjectSchema, query, 'query');
+};
+
 export class BasicAuth implements Auth {
   readonly type: AuthType = 'basic';
-  constructor(readonly username: string, readonly password?: string) {}
+  readonly username: string;
+  readonly password?: string;
+
+  constructor(username: string, password?: string) {
+    const sanitized = sanitizeInput(
+      basicAuthConstructorSchema,
+      {username, password},
+      'BasicAuth'
+    );
+
+    this.username = sanitized.username;
+    this.password = sanitized.password;
+  }
 }
 
 export type Session = {[key: string]: string};
@@ -47,7 +198,7 @@ const encodeAsString = (obj: {[key: string]: string}) => {
 
 export type RequestHeaders = {
   [key: string]: string;
-}
+};
 
 export type SecureContextOptions = tls.SecureContextOptions & {
   readonly rejectUnauthorized?: boolean;
@@ -63,6 +214,8 @@ export type ConnectionOptions = {
   readonly extraCredential?: ExtraCredential;
   readonly ssl?: SecureContextOptions;
   readonly extraHeaders?: RequestHeaders;
+  /** Fails a result poll that receives no data for this long, with code ECONNABORTED. */
+  readonly pollTimeoutMs?: number;
 };
 
 export type QueryStage = {
@@ -153,6 +306,10 @@ export type Query = {
   extraHeaders?: RequestHeaders;
 };
 
+const isBasicAuth = (auth: Auth): auth is Auth & BasicAuthFields => {
+  return auth.type === 'basic';
+};
+
 /**
  * It takes a Headers object and returns a new object with the same keys, but only the values that are
  * truthy
@@ -173,7 +330,7 @@ const cleanHeaders = (headers: RawAxiosRequestHeaders) => {
 class Client {
   private constructor(
     private readonly clientConfig: AxiosRequestConfig,
-    private readonly options: ConnectionOptions
+    readonly options: ConnectionOptions
   ) {}
 
   static create(options: ConnectionOptions): Client {
@@ -196,8 +353,8 @@ class Client {
       ...(options.extraHeaders ?? {}),
     };
 
-    if (options.auth && options.auth.type === 'basic') {
-      const basic: BasicAuth = <BasicAuth>options.auth;
+    if (options.auth && isBasicAuth(options.auth)) {
+      const basic = options.auth;
       clientConfig.auth = {
         username: basic.username,
         password: basic.password ?? '',
@@ -260,7 +417,10 @@ class Client {
    * @param {Query | string} query - The query to execute.
    * @returns A promise that resolves to a QueryResult object.
    */
-  async query(query: Query | string, signal?: AbortSignal): Promise<Iterator<QueryResult>> {
+  async query(
+    query: Query | string,
+    signal?: AbortSignal
+  ): Promise<Iterator<QueryResult>> {
     const req = typeof query === 'string' ? {query} : query;
     const headers: RawAxiosRequestHeaders = {
       [TRINO_USER_HEADER]: req.user,
@@ -270,7 +430,7 @@ class Client {
       [TRINO_EXTRA_CREDENTIAL_HEADER]: encodeAsString(
         req.extraCredential ?? {}
       ),
-    ...(req.extraHeaders ?? {})
+      ...(req.extraHeaders ?? {}),
     };
     const requestConfig = {
       method: 'POST',
@@ -281,10 +441,6 @@ class Client {
       // trino starts running the query and we never send a cancel for it
     };
     const createQueryRes = await this.request<QueryResult>(requestConfig);
-    signal?.addEventListener('abort', () => {
-      this.cancel(createQueryRes.id);
-    });
-
     return new Iterator(new QueryIterator(this, createQueryRes, signal));
   }
 
@@ -309,8 +465,20 @@ class Client {
   }
 }
 
+const clientSchema = z.custom<Client>(value => value instanceof Client, {
+  message: 'Expected a Client instance',
+});
+
 export class Iterator<T> implements AsyncIterableIterator<T> {
-  constructor(private readonly iter: AsyncIterableIterator<T>) {}
+  private readonly iter: AsyncIterableIterator<T>;
+
+  constructor(iter: AsyncIterableIterator<T>) {
+    this.iter = sanitizeInput(
+      asyncIteratorSchema,
+      iter,
+      'iter'
+    ) as AsyncIterableIterator<T>;
+  }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<T> {
     return this;
@@ -320,21 +488,36 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
     return this.iter.next();
   }
 
+  return(value?: T): Promise<IteratorResult<T>> {
+    return this.iter.return
+      ? this.iter.return(value)
+      : Promise.resolve({value, done: true});
+  }
+
   /**
    * Calls a defined callback function on each QueryResult, and returns an array that contains the results.
    * @param fn A function that accepts a QueryResult. map calls the fn function one time for each QueryResult.
    */
   map<B>(fn: (t: T) => B): Iterator<B> {
+    sanitizeInput(functionSchema, fn, 'fn');
+
     const that: AsyncIterableIterator<T> = this.iter;
     const asyncIterableIterator: AsyncIterableIterator<B> = {
       [Symbol.asyncIterator]: () => asyncIterableIterator,
       async next() {
         return that.next().then(result => {
+          if (result.done) {
+            return <IteratorResult<B>>{done: true, value: undefined as never};
+          }
           return <IteratorResult<B>>{
             value: fn(result.value),
-            done: result.done,
+            done: false,
           };
         });
+      },
+      async return() {
+        await that.return?.();
+        return {value: undefined, done: true};
       },
     };
     return new Iterator(asyncIterableIterator);
@@ -345,6 +528,8 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
    * @param fn A function that accepts a QueryResult. forEach calls the fn function one time for each QueryResult.
    */
   async forEach(fn: (value: T) => void): Promise<void> {
+    sanitizeInput(functionSchema, fn, 'fn');
+
     for await (const value of this) {
       fn(value);
     }
@@ -357,6 +542,8 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
    * @param fn A function that accepts a QueryResult and accumulator, and returns an accumulator.
    */
   async fold<B>(acc: B, fn: (value: T, acc: B) => B): Promise<B> {
+    sanitizeInput(functionSchema, fn, 'fn');
+
     await this.forEach(value => (acc = fn(value, acc)));
     return acc;
   }
@@ -366,11 +553,51 @@ export class Iterator<T> implements AsyncIterableIterator<T> {
  * Iterator for the query result data.
  */
 export class QueryIterator implements AsyncIterableIterator<QueryResult> {
-  constructor(
-    private readonly client: Client,
-    private queryResult: QueryResult,
-    private readonly signal?: AbortSignal
-  ) {}
+  private readonly client: Client;
+  private queryResult: QueryResult;
+  private readonly signal?: AbortSignal;
+  private closed = false;
+  private cancellation?: Promise<{ok: true} | {ok: false; error: unknown}>;
+  private readonly onAbort = () => this.startCancellation();
+
+  constructor(client: Client, queryResult: QueryResult, signal?: AbortSignal) {
+    this.client = sanitizeInput(clientSchema, client, 'client');
+    this.queryResult = sanitizeInput(
+      queryResultSchema,
+      queryResult,
+      'queryResult'
+    );
+    this.signal = sanitizeInput(abortSignalSchema.optional(), signal, 'signal');
+    if (this.hasNext()) {
+      if (this.signal?.aborted) this.startCancellation();
+      else this.signal?.addEventListener('abort', this.onAbort, {once: true});
+    }
+  }
+
+  /**
+   * Stops iterating and cancels the query if Trino is still running it. Rejects if the cancel fails.
+   */
+  async return(): Promise<IteratorResult<QueryResult>> {
+    this.detachAbortListener();
+    if (this.hasNext()) this.startCancellation();
+    this.closed = true;
+    const cancellation = await this.cancellation;
+    if (cancellation && !cancellation.ok) throw cancellation.error;
+    return {value: undefined, done: true};
+  }
+
+  private detachAbortListener() {
+    this.signal?.removeEventListener('abort', this.onAbort);
+  }
+
+  private startCancellation() {
+    this.detachAbortListener();
+    // Observe the rejection now; return() delivers it to whoever owns the query's lifecycle.
+    this.cancellation ??= this.client.cancel(this.queryResult.id).then(
+      () => ({ok: true as const}),
+      (error: unknown) => ({ok: false as const, error})
+    );
+  }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<QueryResult> {
     return this;
@@ -381,7 +608,7 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
    * @returns A boolean value.
    */
   hasNext(): boolean {
-    return !!this.queryResult.nextUri;
+    return !this.closed && !!this.queryResult.nextUri;
   }
 
   /**
@@ -394,10 +621,24 @@ export class QueryIterator implements AsyncIterableIterator<QueryResult> {
       return Promise.resolve({value: this.queryResult, done: true});
     }
 
-    this.queryResult = await this.client.request<QueryResult>({
-      url: this.queryResult.nextUri,
-      signal: this.signal
-    });
+    const result = queryResultSchema.safeParse(
+      await this.client.request<unknown>({
+        url: this.queryResult.nextUri,
+        signal: this.signal,
+        // Inactivity limit for a poll; re-fetching the same nextUri is safe, so callers can retry it.
+        timeout: this.client.options.pollTimeoutMs,
+      })
+    );
+    // Keep the accepted statement available for cleanup until the reply is validated.
+    if (!result.success || result.data.id !== this.queryResult.id) {
+      throw Object.assign(new Error('Invalid Trino query result'), {
+        code: 'TRINO_INVALID_QUERY_RESULT',
+      });
+    }
+    // return() may have run while this poll was in flight; its rows belong to a cancelled query.
+    if (this.closed) return {value: undefined, done: true};
+    this.queryResult = result.data;
+    if (!this.hasNext()) this.detachAbortListener();
 
     const data = this.queryResult.data ?? [];
     if (data.length === 0) {
@@ -417,7 +658,13 @@ export class Trino {
   private constructor(private readonly client: Client) {}
 
   static create(options: ConnectionOptions): Trino {
-    return new Trino(Client.create(options));
+    const sanitizedOptions = sanitizeInput(
+      connectionOptionsSchema,
+      options,
+      'options'
+    );
+
+    return new Trino(Client.create(sanitizedOptions));
   }
 
   /**
@@ -425,8 +672,17 @@ export class Trino {
    * @param query - The query to execute.
    * @returns A QueryIterator object.
    */
-  async query(query: Query | string, signal?: AbortSignal): Promise<Iterator<QueryResult>> {
-    return this.client.query(query, signal);
+  async query(
+    query: Query | string,
+    signal?: AbortSignal
+  ): Promise<Iterator<QueryResult>> {
+    const sanitizedQuery = sanitizeQueryInput(query);
+    const sanitizedSignal = sanitizeInput(
+      abortSignalSchema.optional(),
+      signal,
+      'signal'
+    );
+    return this.client.query(sanitizedQuery, sanitizedSignal);
   }
 
   /**
@@ -435,7 +691,12 @@ export class Trino {
    * @returns The query info
    */
   async queryInfo(queryId: string): Promise<QueryInfo> {
-    return this.client.queryInfo(queryId);
+    const sanitizedQueryId = sanitizeInput(
+      nonEmptyStringSchema,
+      queryId,
+      'queryId'
+    );
+    return this.client.queryInfo(sanitizedQueryId);
   }
 
   /**
@@ -444,6 +705,11 @@ export class Trino {
    * @returns The result of the query.
    */
   async cancel(queryId: string): Promise<QueryResult> {
-    return this.client.cancel(queryId);
+    const sanitizedQueryId = sanitizeInput(
+      nonEmptyStringSchema,
+      queryId,
+      'queryId'
+    );
+    return this.client.cancel(sanitizedQueryId);
   }
 }
