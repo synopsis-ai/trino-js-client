@@ -44,7 +44,7 @@
     "typescript-eslint": "^8.57.1"
   },
   "dependencies": {
-    "axios": "1.20.0",
+    "axios": "1.23.0",
     "zod": "4.6.7"
   },
   "resolutions": {
@@ -58,7 +58,12 @@
     "follow-redirects": "^1.16.1",
     "handlebars": "^4.7.10",
     "ip-address": "^10.7.4",
-    "markdown-it": "^14.3.3"
+    "markdown-it": "^14.3.3",
+    "@jest/reporters/glob": "^15.0.20",
+    "jest-config/glob": "^15.0.20",
+    "jest-runtime/glob": "^15.0.20",
+    "test-exclude/glob": "^15.0.20",
+    "test-exclude/minimatch": "^11.0.31"
   },
   "scripts": {
     "build": "tsc --project tsconfig.build.json",
